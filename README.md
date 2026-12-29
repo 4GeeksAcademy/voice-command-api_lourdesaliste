@@ -85,6 +85,87 @@ voice-command-api/
 
 ---
 
+## 🧠 Implementation details
+
+The complete solution integrates **Groq LLM** to interpret natural-language voice commands and convert them into CRUD operations on an in-memory task list.
+
+### `POST /transcribe` flow
+
+1. **Reception**: Accepts both audio (`multipart/form-data`) and direct text (`application/json`).
+2. **Transcription** (audio only): Sends the audio to Groq Whisper (`whisper-large-v3-turbo`) and receives text.
+3. **Interpretation**: Sends the text to Groq LLM (`openai/gpt-oss-20b`) with a system prompt instructing it to return structured JSON indicating endpoint, HTTP method, and parameters.
+4. **Validation**: Checks the returned instruction is semantically valid (known endpoint, allowed method, correct types, no extra parameters).
+5. **Execution**: Calls the corresponding CRUD function on the in-memory task service.
+6. **Response**: Returns `{ transcription, instruction, result }`.
+
+### `POST /instruction` (routing only)
+
+Receives `{ "transcription": "..." }` and returns the routing JSON **without executing any action**. Useful for debugging or inspecting what the LLM interpreted.
+
+### Structured Outputs (strict mode)
+
+The Groq call uses `response_format={"type": "json_schema", "json_schema": {"strict": true, ...}}`. This forces the model to return **exactly** the `endpoint`, `method`, and `params` fields with the correct types, eliminating JSON structure hallucinations.
+
+### Semantic validation (`_validate_instruction`)
+
+Before executing any operation, the following checks are performed:
+
+- The endpoint exists in `ALLOWED_OPERATIONS`.
+- The HTTP method is allowed on that endpoint.
+- If the endpoint requires `task_id`, it must be a positive integer (`bool` is explicitly rejected).
+- No extra parameters beyond the allowed set for the endpoint+method combination.
+- For `PATCH`, at least one of `title` or `done` must be present.
+- Body parameters are validated against Pydantic schemas (`TaskCreate`, `TaskReplace`, `TaskUpdate`).
+
+### Error handling
+
+| Condition | HTTP Code | Exception |
+|---|---|---|
+| Groq unreachable / network error | 502 Bad Gateway | `GroqConnectionError` |
+| Invalid instruction (bad params, unknown endpoint, etc.) | 422 Unprocessable Entity | `InstructionError` |
+| Task ID not found | 404 Not Found | `HTTPException` (from `task_service`) |
+| Unsupported Content-Type | 415 Unsupported Media Type | `HTTPException` |
+
+### Available endpoints
+
+| Method | Path | Description | Parameters |
+|---|---|---|---|
+| `POST` | `/instruction` | Interprets text and returns routing (no execution) | `{ "transcription": "..." }` |
+| `POST` | `/instruction/execute` | Interprets text and executes the CRUD action | `{ "transcription": "..." }` |
+| `POST` | `/transcribe` | Audio → text → routing → execution | `multipart: file, language` or `json: { transcription }` |
+| `GET` | `/tasks` | Lists all tasks | — |
+| `GET` | `/tasks/{task_id}` | Gets a task by ID | — |
+| `POST` | `/tasks` | Creates a task | `{ "title": "...", "done": bool }` |
+| `PUT` | `/tasks/{task_id}` | Fully replaces a task | `{ "title": "...", "done": bool }` |
+| `PATCH` | `/tasks/{task_id}` | Partially updates a task | `{ "title"? , "done"? }` |
+| `DELETE` | `/tasks/{task_id}` | Deletes a task | — |
+
+### Data model (tasks)
+
+```json
+{
+  "id": 1,
+  "title": "Buy groceries",
+  "done": false
+}
+```
+
+Storage is **in-memory**: all data is lost when the server restarts.
+
+### Configuration
+
+Environment variables (`.env` file):
+
+| Variable | Default | Description |
+|---|---|---|
+| `GROQ_API_KEY` | (required) | Groq API key |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | LLM model for instruction routing |
+| `GROQ_TRANSCRIPTION_MODEL` | `whisper-large-v3-turbo` | Audio transcription model |
+| `REQUEST_TIMEOUT_SECONDS` | `45.0` | HTTP request timeout |
+| `ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Allowed CORS origins |
+
+---
+
 ## 🌱 How to start the project
 
 You can open this project in [GitHub Codespaces](https://codespaces.new/4GeeksAcademy/voice-command-api) or clone it locally.
@@ -137,22 +218,15 @@ npm run dev
 
 ---
 
-## 💻 What you need to do
+## 💻 What was implemented
 
-- [ ] Create a module-level `tasks` list with `id`, `title`, and `done`, using unique incremental IDs.
-- [ ] Implement `GET /tasks`, `POST /tasks`, `PUT /tasks/{task_id}`, `PATCH /tasks/{task_id}`, and `DELETE /tasks/{task_id}` using in-memory state.
-- [ ] Implement `POST /instruction` to receive `{ "transcription": "..." }`, call Groq, and return **only** routing JSON (no task execution):
-
-```json
-{
-  "endpoint": "/tasks",
-  "method": "POST",
-  "params": { "title": "Buy groceries" }
-}
-```
-
-- [ ] Implement `POST /transcribe` to accept `multipart/form-data`, convert audio to text, reuse `/instruction` logic, execute the selected action, and return `transcription`, `instruction`, and `result`.
-- [ ] Do not hardcode intent matching with manual rules such as `if "add" in text`.
+- [x] Module-level `tasks` list with `id`, `title`, and `done`, using unique incremental IDs.
+- [x] `GET /tasks`, `GET /tasks/{task_id}`, `POST /tasks`, `PUT /tasks/{task_id}`, `PATCH /tasks/{task_id}`, and `DELETE /tasks/{task_id}` using in-memory state.
+- [x] `POST /instruction` receives `{ "transcription": "..." }`, calls Groq with Structured Outputs, and returns **only** routing JSON (no task execution).
+- [x] `POST /instruction/execute` interprets and executes the CRUD action in a single call.
+- [x] `POST /transcribe` accepts `multipart/form-data` (audio) and `application/json` (text), transcribes with Whisper, reuses `/instruction` routing logic, executes the action, and returns `transcription`, `instruction`, and `result`.
+- [x] Semantic instruction validation: correct types, allowed parameters, `task_id` as positive integer, no extra parameters.
+- [x] No hardcoded intent matching: all routing is delegated to the LLM via system prompt and Structured Outputs.
 
 ⚠️ **IMPORTANT:** The frontend does not resolve intents with Web Speech API. It only captures audio (up to 20 seconds), sends it to `POST /transcribe`, and shows backend transcription to debug STT vs. routing issues.
 

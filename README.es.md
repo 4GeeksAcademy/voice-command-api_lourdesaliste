@@ -85,6 +85,87 @@ voice-command-api/
 
 ---
 
+## 🧠 ¿Qué se ha implementado?
+
+La solución completa incluye **integración con Groq LLM** para interpretar comandos de voz en lenguaje natural y convertirlos en operaciones CRUD sobre una lista de tareas en memoria.
+
+### Flujo de `POST /transcribe`
+
+1. **Recepción**: Acepta tanto audio (`multipart/form-data`) como texto directo (`application/json`).
+2. **Transcripción** (solo audio): Envía el audio a Groq Whisper (`whisper-large-v3-turbo`) y obtiene texto.
+3. **Interpretación**: Envía el texto a Groq LLM (`openai/gpt-oss-20b`) con un system prompt que le indica que devuelva JSON estructurado indicando endpoint, método HTTP y parámetros.
+4. **Validación**: Verifica que la instrucción devuelta sea semánticamente válida (endpoint conocido, método permitido, tipos correctos, sin parámetros extra).
+5. **Ejecución**: Llama a la función CRUD correspondiente en el servicio de tareas en memoria.
+6. **Respuesta**: Devuelve `{ transcription, instruction, result }`.
+
+### `POST /instruction` (solo ruteo)
+
+Recibe `{ "transcription": "..." }` y devuelve el JSON de ruteo **sin ejecutar ninguna acción**. Útil para depurar o inspeccionar qué interpretó el LLM.
+
+### Structured Outputs (modo estricto)
+
+La llamada a Groq usa `response_format={"type": "json_schema", "json_schema": {"strict": true, ...}}`. Esto obliga al modelo a devolver **exactamente** los campos `endpoint`, `method` y `params` con los tipos correctos, eliminando alucinaciones en la estructura JSON.
+
+### Validación semántica (`_validate_instruction`)
+
+Antes de ejecutar cualquier operación, se comprueba:
+
+- El endpoint existe en `ALLOWED_OPERATIONS`.
+- El método HTTP está permitido en ese endpoint.
+- Si el endpoint requiere `task_id`, debe ser un entero positivo (se rechaza `bool` explícitamente).
+- No hay parámetros extra no permitidos para la combinación endpoint+método.
+- Para `PATCH`, al menos uno de `title` o `done` debe estar presente.
+- Los parámetros del cuerpo se validan contra los schemas Pydantic (`TaskCreate`, `TaskReplace`, `TaskUpdate`).
+
+### Manejo de errores
+
+| Condición | Código HTTP | Excepción |
+|---|---|---|
+| Groq no responde / error de red | 502 Bad Gateway | `GroqConnectionError` |
+| Instrucción inválida (parámetros incorrectos, endpoint desconocido, etc.) | 422 Unprocessable Entity | `InstructionError` |
+| Task ID no encontrado | 404 Not Found | `HTTPException` (desde `task_service`) |
+| Content-Type no soportado | 415 Unsupported Media Type | `HTTPException` |
+
+### Endpoints disponibles
+
+| Método | Ruta | Descripción | Parámetros |
+|---|---|---|---|
+| `POST` | `/instruction` | Interpreta texto y devuelve ruteo (sin ejecutar) | `{ "transcription": "..." }` |
+| `POST` | `/instruction/execute` | Interpreta texto y ejecuta la acción CRUD | `{ "transcription": "..." }` |
+| `POST` | `/transcribe` | Audio → texto → ruteo → ejecución | `multipart: file, language` o `json: { transcription }` |
+| `GET` | `/tasks` | Lista todas las tareas | — |
+| `GET` | `/tasks/{task_id}` | Obtiene una tarea por ID | — |
+| `POST` | `/tasks` | Crea una tarea | `{ "title": "...", "done": bool }` |
+| `PUT` | `/tasks/{task_id}` | Reemplaza una tarea completamente | `{ "title": "...", "done": bool }` |
+| `PATCH` | `/tasks/{task_id}` | Actualiza parcialmente una tarea | `{ "title"? , "done"? }` |
+| `DELETE` | `/tasks/{task_id}` | Elimina una tarea | — |
+
+### Modelo de datos (tareas)
+
+```json
+{
+  "id": 1,
+  "title": "Buy groceries",
+  "done": false
+}
+```
+
+El almacenamiento es **en memoria**: los datos se pierden al reiniciar el servidor.
+
+### Configuración
+
+Variables de entorno (archivo `.env`):
+
+| Variable | Valor por defecto | Descripción |
+|---|---|---|
+| `GROQ_API_KEY` | (obligatorio) | API key de Groq |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | Modelo LLM para ruteo de instrucciones |
+| `GROQ_TRANSCRIPTION_MODEL` | `whisper-large-v3-turbo` | Modelo de transcripción de audio |
+| `REQUEST_TIMEOUT_SECONDS` | `45.0` | Timeout para peticiones HTTP |
+| `ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Orígenes permitidos para CORS |
+
+---
+
 ## 🌱 Como iniciar el proyecto
 
 Puedes abrir este proyecto en [GitHub Codespaces](https://codespaces.new/4GeeksAcademy/voice-command-api) o clonarlo localmente.
@@ -137,22 +218,15 @@ npm run dev
 
 ---
 
-## 💻 Qué debes hacer
+## 💻 Qué se implementó
 
-- [ ] Crea una lista `tasks` a nivel de modulo con `id`, `title` y `done`, usando IDs unicos e incrementales.
-- [ ] Implementa `GET /tasks`, `POST /tasks`, `PUT /tasks/{task_id}`, `PATCH /tasks/{task_id}` y `DELETE /tasks/{task_id}` con almacenamiento en memoria.
-- [ ] Implementa `POST /instruction` para recibir `{ "transcription": "..." }`, llamar a Groq y devolver **solo** JSON de routing (sin ejecutar tareas):
-
-```json
-{
-  "endpoint": "/tasks",
-  "method": "POST",
-  "params": { "title": "Buy groceries" }
-}
-```
-
-- [ ] Implementa `POST /transcribe` para aceptar `multipart/form-data`, convertir audio a texto, reutilizar la logica de `/instruction`, ejecutar la accion y devolver `transcription`, `instruction` y `result`.
-- [ ] No hardcodees el routing con reglas manuales como `if "add" in text`.
+- [x] Lista `tasks` a nivel de módulo con `id`, `title` y `done`, usando IDs únicos e incrementales.
+- [x] `GET /tasks`, `GET /tasks/{task_id}`, `POST /tasks`, `PUT /tasks/{task_id}`, `PATCH /tasks/{task_id}` y `DELETE /tasks/{task_id}` con almacenamiento en memoria.
+- [x] `POST /instruction` recibe `{ "transcription": "..." }`, llama a Groq con Structured Outputs y devuelve **solo** JSON de ruteo (sin ejecutar tareas).
+- [x] `POST /instruction/execute` interpreta y ejecuta la acción CRUD en un solo paso.
+- [x] `POST /transcribe` acepta `multipart/form-data` (audio) y `application/json` (texto), transcribe con Whisper, reutiliza la lógica de `/instruction`, ejecuta la acción y devuelve `transcription`, `instruction` y `result`.
+- [x] Validación semántica de instrucciones: tipos correctos, parámetros permitidos, `task_id` como entero positivo, sin parámetros extra.
+- [x] Sin hardcodeo de intenciones: todo el ruteo se delega al LLM mediante system prompt y Structured Outputs.
 
 ⚠️ **IMPORTANTE:** El frontend no decide intenciones con Web Speech API. Solo captura audio (hasta 20 segundos), envia a `POST /transcribe` y muestra la transcripcion del backend para depurar STT vs. routing.
 
